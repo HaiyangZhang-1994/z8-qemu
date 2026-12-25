@@ -72,6 +72,12 @@ The right-hand control panel provides **4 tabs**:
 
 ---
 
+## Optional: Repeat and Stress Test
+
+`tools/z8_soak.py` repeats camera-like use of one MAIN and logs every fault. It only runs when you start it. See [docs/z8-soak.md](../docs/z8-soak.md).
+
+---
+
 ## Companion CLI Tools
 
 ### 1. Dynamic Sensor Image Feeder (`bayer_feed.py`)

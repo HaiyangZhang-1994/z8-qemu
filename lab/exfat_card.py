@@ -374,8 +374,12 @@ def _parse_dir_entries(buf: bytes) -> list[dict[str, Any]]:
     return items
 
 
-def put_tree(card_path: Path, top_dirname: str, tree: dict[str, Any]) -> dict[str, Any]:
-    """Write a directory tree under /<top_dirname> on an existing MBR+exFAT card."""
+def put_tree(card_path: Path, top_dirname: str, tree: dict[str, Any] | bytes | int) -> dict[str, Any]:
+    """Write a directory tree under /<top_dirname> on an existing MBR+exFAT card.
+
+    A file is given as bytes, or as an int for that many allocated but unwritten
+    (sparse) bytes. If ``tree`` itself is a file, it is stored as /<top_dirname>.
+    """
     card_path = Path(card_path)
     with card_path.open("r+b") as f:
         meta = _open_exfat_meta(f)
@@ -414,6 +418,16 @@ def put_tree(card_path: Path, top_dirname: str, tree: dict[str, Any]) -> dict[st
 
         summary: dict[str, int] = {}
 
+        def write_file(val: bytes | int) -> tuple[int, int]:
+            size = val if isinstance(val, int) else len(val)
+            if size == 0:
+                return 0, 0
+            c = alloc((size + sc - 1) // sc)
+            if not isinstance(val, int):
+                f.seek(_cluster_off(meta, c))
+                f.write(val)
+            return c, size
+
         def write_dir(entries: dict[str, Any], prefix: str) -> int:
             dc = alloc(1)
             db = bytearray(sc)
@@ -423,16 +437,9 @@ def put_tree(card_path: Path, top_dirname: str, tree: dict[str, Any]) -> dict[st
                     sub_dc = write_dir(val, f"{prefix}/{name}")
                     es = _entry_set(name, 0x10, sub_dc, sc, no_fat_chain=True)
                 else:
-                    data = bytes(val)
-                    if len(data) > 0:
-                        ncl = (len(data) + sc - 1) // sc
-                        c = alloc(ncl)
-                        f.seek(_cluster_off(meta, c))
-                        f.write(data)
-                    else:
-                        c = 0
-                    es = _entry_set(name, 0x20, c, len(data), no_fat_chain=True)
-                    summary[f"{prefix}/{name}"] = len(data)
+                    c, size = write_file(val)
+                    es = _entry_set(name, 0x20, c, size, no_fat_chain=True)
+                    summary[f"{prefix}/{name}"] = size
                 if pos + len(es) > sc:
                     raise OSError(f"Directory cluster overflow in {prefix}")
                 db[pos : pos + len(es)] = es
@@ -461,8 +468,13 @@ def put_tree(card_path: Path, top_dirname: str, tree: dict[str, Any]) -> dict[st
             else:
                 scan += 32
 
-        top_dc = write_dir(tree, top_dirname)
-        es_top = _entry_set(top_dirname, 0x10, top_dc, sc, no_fat_chain=True)
+        if isinstance(tree, dict):
+            top_dc = write_dir(tree, top_dirname)
+            es_top = _entry_set(top_dirname, 0x10, top_dc, sc, no_fat_chain=True)
+        else:
+            top_dc, size = write_file(tree)
+            es_top = _entry_set(top_dirname, 0x20, top_dc, size, no_fat_chain=True)
+            summary[top_dirname] = size
         if i + len(es_top) > sc:
             raise OSError("Root directory cluster full")
         rd_buf[i : i + len(es_top)] = es_top
@@ -511,6 +523,26 @@ def extract_file(card_path: Path, rel_path: str) -> bytes:
             if not item["directory"] and item["path"].upper() == target:
                 return _read_cluster_chain(f, meta, item["cluster"], item["size"], item["no_fat_chain"])
     raise FileNotFoundError(f"File not found on virtual card: {rel_path}")
+
+
+def make_used_card(card_path: Path, *, photos: int = 300, free_mib: int = 1024, stale: tuple[str, ...] = ("Z8PRESTP.BIN",)) -> dict[str, Any]:
+    """Turn a new card into one that has been in a camera: old photos, little free space, leftover files.
+
+    The photos hold unreadable authored bytes. The stale root files are the kind that
+    third-party firmware leaves behind and reads again after an update.
+    """
+    put_tree(card_path, "DCIM", {"100NCZ_8": {f"DSC_{number:04d}.NEF": b"not a photo" * 400 for number in range(1, photos + 1)}})
+    for name in stale:
+        put_tree(card_path, name, b"\xa5" * 4096)
+    with Path(card_path).open("rb") as f:
+        meta = _open_exfat_meta(f)
+        capacity = meta["cluster_count"] * meta["sc"]
+        used = sum(row["size"] + meta["sc"] for row in catalog(card_path))
+    # Leave room for the allocation bitmap and up-case table as well.
+    filler = capacity - used - free_mib * 1024 * 1024 - 16 * meta["sc"]
+    if filler > 0:
+        put_tree(card_path, "FILLER.BIN", filler)
+    return dict(photos=photos, stale=list(stale), filler=max(filler, 0), free_mib=free_mib)
 
 
 def load_host_dir_tree(host_dir: Path) -> dict[str, Any]:

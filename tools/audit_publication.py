@@ -230,6 +230,9 @@ RETIRED_LEGACY_FILES = {
     'tests/test_z8_serial5_config.py',
 } | RETIRED_EXPERIMENT_AND_DOC_FILES
 FILES -= RETIRED_LEGACY_FILES
+# Optional repeat test for one Z8 MAIN and the guest checks behind /api/health.
+FILES.update({'profiles/z8-c311-health.json', 'tools/z8_health.py', 'tools/z8_soak.py',
+              'tools/z8_compare_nefs.py', 'tests/test_z8_health.py', 'docs/z8-soak.md'})
 # Explicitly reviewed unified QEMU 11.1.1 stack (WonderLantern/z8-qemu base +
 # Z63 EXPEED 7 peripheral ports + Dynamic Bayer + Host AI Bridge + lab/ + plugins/).
 FILES.update({

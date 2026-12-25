@@ -58,6 +58,7 @@ from service_serial8 import WritePeer  # noqa: E402
 import z8_nvme_evidence  # noqa: E402
 import z8_resources  # noqa: E402
 from z8_properties import make_boundary_peer  # noqa: E402
+import z8_health  # noqa: E402
 
 # Avoid dumping thousands of continuous-tx-*.bin files during long interactive sessions.
 _ORIG_PGI_SAVE = probe_graphics_image.save
@@ -70,6 +71,7 @@ def _fast_pgi_save(guest, stem, address, length):
 # Verified Z8 C3.11 MCU family-2 button byte offsets (124-byte key body)
 BUTTON_OFFSETS: dict[str, int] = {
     "rec": 0x09,
+    "rel": 0x10,
     "right": 0x22,
     "left": 0x23,
     "up": 0x24,
@@ -633,6 +635,20 @@ def rd_int(g, addr: int, size: int) -> int:
     return int.from_bytes(g.read_bytes(addr, size), "little")
 
 
+def missing_capture_cells() -> list[tuple[str, int, bytes]]:
+    """Synthetic sensor-resource cells for the release modes that the fixed fixtures do not cover.
+
+    The processing table holds a 1-based record index per slot. A zero cell makes stock 0x41170d84
+    read 32 bytes before the first record, which crashed stock C3.11 on a C30 pre-release burst.
+    The timing table holds one line coefficient per selector and sub-selector (0x41172254).
+    """
+    cells = [(f"z8-capture-processing-{slot}.bin", 0x47F5AF40 + slot, b"\x01")
+             for slot in range(16) if slot not in (0, 1, 2, 15)]
+    cells += [(f"z8-capture-timing-{selector}-{sub}.bin", 0x47F62ED2 + selector * 0xC0 + sub * 0x30, struct.pack("<H", 1200))
+              for selector in range(14) for sub in range(4) if (selector, sub) not in ((0, 3), (1, 3), (13, 3))]
+    return cells
+
+
 class Z8LabGuest(Transport):
     """Flexible Z8 C3.11 guest supporting stock or custom MAIN, virtual exFAT card, and unified QEMU 11.1.1 peripherals."""
 
@@ -651,6 +667,7 @@ class Z8LabGuest(Transport):
         audio_wav: Path | None = None,
         profile: str = "full",
         icount_sleep: bool = True,
+        card_write_bps: int = 0,
     ):
         self.firmware = firmware.resolve()
         self.out = out.resolve()
@@ -764,15 +781,17 @@ class Z8LabGuest(Transport):
                 ("z8-capture-selector2.bin", 0x47F5AF42, b"\x01"),
                 ("z8-capture-timing-input.bin", 0x47F63022, struct.pack("<H", 1200)),
                 ("z8-capture-processing-input.bin", 0x47F5AF4F, b"\x01"),
+                *missing_capture_cells(),
             ):
                 p_bin = self.out / fname
                 p_bin.write_bytes(raw_bytes)
                 self.command += ["-device", f"loader,file={p_bin},addr={addr:#x},force-raw=on"]
 
         if card is not None:
+            slow = f",throttling.bps-write={card_write_bps}" if card_write_bps else ""
             self.command += [
                 "-drive",
-                f"file={card.resolve()},if=none,id=card,format=raw",
+                f"file={card.resolve()},if=none,id=card,format=raw{slow}",
                 "-device",
                 z8_nvme_evidence.CARD_DEVICE,
             ]
@@ -976,6 +995,12 @@ def read_firmware_diagnostics(g: Z8LabGuest) -> dict[str, Any]:
     except Exception:
         diag["err_nz"] = False
 
+    try:
+        # Release mode: dial group, continuous kind, and the C20 flag bit used by third-party builds
+        diag["release_mode"] = [rd_int(g, 0xA03B985DC, 4), rd_int(g, 0xA03B985F0, 4), rd_int(g, 0xA03D732A5, 1) >> 6 & 1]
+    except Exception:
+        pass
+
     diag["menu"] = read_menu_state(g)
     return diag
 
@@ -1139,6 +1164,9 @@ class InteractiveController:
         self.icount_sleep = args.icount_sleep
         self.card_dir = args.card_dir.resolve() if args.card_dir and args.card_dir.is_dir() else None
         self.card_subdir = args.card_subdir
+        self.card_write_bps = args.card_write_bps
+        self.continue_unknown = args.continue_unknown
+        self.health_profile = z8_health.load_profile()
 
         self.session_num = 0
         self.session_stop = threading.Event()
@@ -1172,6 +1200,8 @@ class InteractiveController:
             "z8_unk": 0,
             "z9_unk": 0,
             "panics": 0,
+            "guest_crash": None,
+            "unknown_continued": 0,
             "diag": {},
             "subsystems": {},
             "stderr_tail": [],
@@ -1202,6 +1232,11 @@ class InteractiveController:
 
         if self.card_mode == "blank":
             self.log_event("card", "空白虚拟 exFAT 卡就绪")
+            return self.card_path
+
+        if self.card_mode == "used":
+            used = exfat_card.make_used_card(self.card_path)
+            self.log_event("card", f"虚拟卡已做成用过的样子: {used['photos']} 张旧照片，残留 {', '.join(used['stale'])}，剩 {used['free_mib']} MiB")
             return self.card_path
 
         if self.card_mode == "dir" and self.card_dir and self.card_dir.is_dir():
@@ -1265,6 +1300,8 @@ class InteractiveController:
                     "z8_unk": 0,
                     "z9_unk": 0,
                     "panics": 0,
+                    "guest_crash": None,
+                    "unknown_continued": 0,
                     "diag": {},
                     "subsystems": {
                         "bayer_scene": self.bayer_scene,
@@ -1368,6 +1405,7 @@ class InteractiveController:
                 audio_wav=audio_wav_path,
                 profile=self.profile,
                 icount_sleep=self.icount_sleep,
+                card_write_bps=self.card_write_bps,
             )
             guest.cancel_event = self.session_stop
             self.guest = guest
@@ -1460,6 +1498,8 @@ class InteractiveController:
                 pending_actions: list[tuple[float, dict[str, Any]]] = []
                 next_diag_at = 0.0
                 next_fallback_shot_at = 0.0
+                crash: dict[str, Any] | None = None
+                unknown_continued = 0
                 t_boot_done = time.monotonic()
                 v_at_boot = 0.0
 
@@ -1505,6 +1545,11 @@ class InteractiveController:
                             del peer.record["rx"][:100]
                         if len(peer.record["events"]) > 400:
                             del peer.record["events"][:200]
+                        if not handled and not explicit_stop and unknown_continued < self.continue_unknown:
+                            unknown_continued += 1
+                            self.log_event("warn", f"未建模寄存器访问，按 --continue-unknown 继续 ({unknown_continued}/{self.continue_unknown})")
+                            g.qmp.command("cont")
+                            continue
                         if not handled and not explicit_stop:
                             # Guest halted (e.g. standby power-down or fault)
                             with self.lock:
@@ -1535,6 +1580,13 @@ class InteractiveController:
                         g.qmp.command("stop")
                         peer.handle()
                         diag = read_firmware_diagnostics(g)
+                        if z8_health.crashed(g.read_bytes, self.health_profile) and (crash is None or "signature" not in crash):
+                            if crash is None:
+                                self.log_event("error", "固件进入了自己的崩溃处理程序")
+                            crash = {"virtual_s": round(virtual_s, 2)} | (z8_health.crash_report(
+                                g.read_bytes, [g.qmp.hmp("info registers", cpu) for cpu in range(4)], self.health_profile) or {})
+                            if "signature" in crash:
+                                self.log_event("error", f"崩溃位置 {crash['signature']} FAR={crash['far']}")
 
                         # Fallback screendump only if scanout-live hasn't produced frames yet
                         if hub.seq == 0 and lcd_st.get("frames", 0) > 0 and now >= next_fallback_shot_at:
@@ -1562,6 +1614,8 @@ class InteractiveController:
                             "audio_wav_bytes": audio_wav_path.stat().st_size if audio_wav_path.exists() else 0,
                             "toplcd_ready": toplcd_shm_path.exists() and toplcd_shm_path.stat().st_size >= 64,
                         }
+                        if crash is not None:
+                            phase_str = "固件已崩溃（卡在崩溃处理程序里）"
                         with self.lock:
                             self.status.update({
                                 "phase": phase_str,
@@ -1580,7 +1634,9 @@ class InteractiveController:
                                 "zero_stop": hub.meta.get("zero_stop", True),
                                 "z8_unk": z8u,
                                 "z9_unk": z9u,
-                                "panics": panics,
+                                "panics": panics + (crash is not None),
+                                "guest_crash": crash,
+                                "unknown_continued": unknown_continued,
                                 "diag": diag,
                                 "subsystems": subsystems,
                                 "mic": mic.summary(),
@@ -1693,6 +1749,12 @@ class InteractiveController:
                                 down = bool(cmd["down"])
                                 set_capture_gpio(True, down)
                                 peer.enqueue_external(build_key_body(half=True, full=down, movie_mode=movie_mode), 2)
+
+                            elif kind == "health":
+                                try:
+                                    cmd["reply"].put(z8_health.inspect(g.read_bytes, self.health_profile))
+                                except Exception as exc:
+                                    cmd["reply"].put({"error": f"{type(exc).__name__}: {exc}"})
 
                             elif kind == "exposure_mode_step":
                                 delta = int(cmd.get("delta", -1))
@@ -2048,6 +2110,21 @@ def make_handler(ctrl: InteractiveController):
                     self._send_json(200, {"ok": True})
                     return
 
+                if route == "/api/full":
+                    body = self._read_json_body()
+                    ctrl.enqueue({"kind": "full_raw", "down": bool(body.get("down", True))})
+                    self._send_json(200, {"ok": True})
+                    return
+
+                if route == "/api/health":
+                    reply: queue.Queue[dict[str, Any]] = queue.Queue()
+                    ctrl.enqueue({"kind": "health", "reply": reply})
+                    try:
+                        self._send_json(200, reply.get(timeout=30))
+                    except queue.Empty:
+                        self._send_json(503, {"error": "虚拟机没有响应健康检查"})
+                    return
+
                 if route == "/api/shutter":
                     ctrl.enqueue({"kind": "shutter"})
                     self._send_json(200, {"ok": True})
@@ -2174,7 +2251,7 @@ def make_handler(ctrl: InteractiveController):
                             return
                         ctrl.main_path = cand
                     if body.get("card_mode"):
-                        if body["card_mode"] not in ("blank", "dir", "none"):
+                        if body["card_mode"] not in ("blank", "used", "dir", "none"):
                             self._send_json(400, {"error": "invalid card_mode"})
                             return
                         ctrl.card_mode = body["card_mode"]
@@ -2209,9 +2286,10 @@ def main() -> None:
     ap.add_argument("--card", type=Path, help="Optional explicit virtual exFAT card .raw path")
     ap.add_argument(
         "--card-mode",
-        choices=("blank", "dir", "none"),
+        choices=("blank", "used", "dir", "none"),
         default="blank",
-        help="Virtual card mode: blank (empty exFAT card), dir (seed from --card-dir), or none (no card)",
+        help="Virtual card mode: blank (empty exFAT card), used (old photos, leftover files, little free space), "
+             "dir (seed from --card-dir), or none (no card)",
     )
     ap.add_argument("--reuse-card", action="store_true", help="Reuse --card without reformatting")
     ap.add_argument(
@@ -2228,6 +2306,10 @@ def main() -> None:
     ap.add_argument("--profile", choices=("full", "minimal"), default="full")
     ap.add_argument("--lang", choices=tuple(LANG_VALUES.keys()), default="zh-CN")
     ap.add_argument("--no-icount-sleep", dest="icount_sleep", action="store_false", default=True, help="Disable icount sleep=on (may cause menu key stalls)")
+    ap.add_argument("--card-write-bps", type=int, default=0,
+                    help="Limit virtual card writes to this many bytes per second (0 = no limit)")
+    ap.add_argument("--continue-unknown", type=int, default=0, metavar="N",
+                    help="Diagnostic: resume after up to N unmodelled register accesses instead of stopping; counted in the status")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8788)
     args = ap.parse_args()

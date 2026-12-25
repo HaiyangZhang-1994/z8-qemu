@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "scope": "Z8 C3.11 MAIN addresses read by tools/z8_health.py; observed on the original MAIN, valid for a derived MAIN only while it keeps these objects",
+  "crash": {
+    "flag": "0xa02b046e2",
+    "park_pc": "0x40c036fc",
+    "handler": "0x40c028c8",
+    "evidence": "Fatal handler 0x40c028c8 sets the byte and parks its CPU at 0x40c036fc with x19=saved context (x0..x30, sp at +0xf8, elr at +0x100), x22=FAR, x23=ESR"
+  },
+  "tables": [
+    {
+      "name": "setting-items",
+      "runtime_count": "0xa04812848",
+      "rom_count": "0x44182fec",
+      "evidence": "The setting service copies its item count to RAM; the ROM descriptor holds the count of the table that really exists"
+    }
+  ],
+  "tasks": {
+    "count": "0xa02aaaab8",
+    "table": "0xa0499e430",
+    "limit": 1024,
+    "evidence": "sta_tsk 0x401855e0 bounds the ID by the count and indexes 8-byte TCB pointers; cre_tsk 0x40185064 stores entry/priority/stack size/stack base in the record at TCB+0x10. Stacks start as zero bytes"
+  },
+  "heaps": {
+    "pools": "0xa03203dc8",
+    "count": 2,
+    "evidence": "malloc 0x40d2c408 indexes 32-byte pool records {mstate, bytes, base}; 0x40174870/0x401753e0 are dlmalloc 2.8 mspace_malloc/mspace_free"
+  }
+}
